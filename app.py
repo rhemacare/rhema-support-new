@@ -1,13 +1,14 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic_settings import BaseSettings
 from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from datetime import datetime, timedelta
 from jose import jwt, JWTError
 from passlib.hash import bcrypt
-import os, shutil, uuid
+import os, shutil, uuid, zipfile, tempfile
 
 # ---------------- Settings ----------------
 class Settings(BaseSettings):
@@ -20,13 +21,22 @@ settings = Settings()
 
 app = FastAPI(title="Rhema Support")
 
-# Allow your domain
+# CORS — allow your production domain (add more origins if needed)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://support.rhemasys.in"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Health (HEAD /) and redirect GET / -> /web/
+@app.head("/")
+def head_ok():
+    return Response(status_code=200)
+
+@app.get("/")
+def root_redirect():
+    return RedirectResponse(url="/web/")
 
 # ---------------- Database ----------------
 engine = create_engine(
@@ -73,7 +83,7 @@ def get_db():
     finally:
         db.close()
 
-# Seed admin
+# Seed admin once
 with SessionLocal() as db:
     if not db.query(User).filter_by(email=settings.admin_email).first():
         db.add(User(
@@ -102,11 +112,7 @@ def require_admin(auth: str = Depends(bearer_token), db: Session = Depends(get_d
     except JWTError:
         raise HTTPException(401, "Invalid token")
 
-# ---------------- Routes ----------------
-@app.get("/", response_class=HTMLResponse)
-def home(_: Request):
-    return "<h2>Rhema Support</h2><p>Welcome! API docs at <a href='/docs'>/docs</a></p>"
-
+# ---------------- Routes: Admin / Devices / OTP ----------------
 @app.post("/api/admin/login")
 def admin_login(email: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
     u = db.query(User).filter_by(email=email).first()
@@ -129,7 +135,7 @@ def register_device(payload: dict, db: Session = Depends(get_db)):
     db.add(d); db.commit()
     return {"ok": True, "device_id": d.id}
 
-# OTP flow
+# OTP (demo)
 _otps: dict[str, tuple[str, datetime]] = {}
 @app.post("/api/auth/start")
 def auth_start(payload: dict):
@@ -147,7 +153,7 @@ def auth_verify(payload: dict):
         raise HTTPException(401, "Invalid or expired OTP")
     return {"access_token": create_token({"sub": mac, "role": "user"})}
 
-# File handling
+# ---------------- Routes: Files (manual/json/lesson/update) ----------------
 os.makedirs("content", exist_ok=True)
 
 @app.post("/api/files/upload")
@@ -160,7 +166,8 @@ def upload_file(
     folder = os.path.join("content", kind, lang)
     os.makedirs(folder, exist_ok=True)
     dest = os.path.join(folder, title)
-    with open(dest, "wb") as f: shutil.copyfileobj(file.file, f)
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(file.file, f)
     fe = FileEntry(kind=kind, lang=lang, title=title, path=dest,
                    device_model=device_model, version=version)
     db.add(fe); db.commit()
@@ -182,3 +189,45 @@ def latest_update(device_model: str, db: Session = Depends(get_db)):
     row = db.query(FileEntry).filter_by(kind="update", device_model=device_model).order_by(FileEntry.created_at.desc()).first()
     if not row: raise HTTPException(404, "No update")
     return {"id": row.id, "version": row.version, "title": row.title}
+
+@app.delete("/api/files/delete/{file_id}")
+def delete_file(file_id: int, _=Depends(require_admin), db: Session = Depends(get_db)):
+    r = db.query(FileEntry).filter_by(id=file_id).first()
+    if not r: raise HTTPException(404, "Not found")
+    try:
+        if os.path.exists(r.path): os.remove(r.path)
+    except Exception:
+        pass
+    db.delete(r); db.commit()
+    return {"ok": True, "deleted": file_id}
+
+# ---------------- Route: Upload WHOLE web app ZIP → serve at /web/ ----------------
+@app.post("/api/app/upload")
+def upload_app_zip(file: UploadFile = File(...), _=Depends(require_admin)):
+    if not file.filename.lower().endswith(".zip"):
+        raise HTTPException(400, "Upload a .zip")
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
+    try:
+        # save to temp
+        with tmp as f:
+            shutil.copyfileobj(file.file, f)
+        # replace existing site/
+        shutil.rmtree("site", ignore_errors=True)
+        os.makedirs("site", exist_ok=True)
+        # extract zip
+        with zipfile.ZipFile(tmp.name, "r") as z:
+            z.extractall("site")
+        # sanity check
+        idx = os.path.join("site", "index.html")
+        if not os.path.exists(idx):
+            raise HTTPException(400, "ZIP must contain index.html at root")
+        return {"ok": True, "message": "App uploaded", "index": "/web/"}
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except Exception:
+            pass
+
+# Serve uploaded (or committed) static site
+os.makedirs("site", exist_ok=True)
+app.mount("/web", StaticFiles(directory="site", html=True), name="web")
